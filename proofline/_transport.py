@@ -625,6 +625,16 @@ def redirect_error(status: int) -> ProoflineError:
     )
 
 
+def keep_retry_after(error: ProoflineError, response: httpx2.Response) -> ProoflineError:
+    """Keep retry hints even when we reject the body of a retryable HTTP problem."""
+    if error.status in (429, 503):
+        value = response.headers.get("Retry-After")
+        if value is not None:
+            error.retry_after_present = True
+            error.retry_after = retry_after(value)
+    return error
+
+
 def unreadable_problem(status: int) -> ProoflineError:
     return ProoflineError(status, "about:blank", "Proofline returned an unreadable HTTP problem.")
 
@@ -734,26 +744,27 @@ class RetryTransport(httpx2.BaseTransport):
                 raise redirect_error(response.status_code) from None
             if encoded_response(response):
                 response.close()
-                raise encoding_error(response.status_code) from None
+                raise keep_retry_after(encoding_error(response.status_code), response) from None
             if not isinstance(response.stream, httpx2.SyncByteStream):
                 response.close()
-                raise unreadable_problem(response.status_code)
+                raise keep_retry_after(unreadable_problem(response.status_code), response)
             response.stream = DeadlineStream(response.stream, response.status_code, deadline)
             if 200 <= response.status_code < 300:
                 return response
             try:
                 response.read()
                 error = problem(response, self._token, request)
+            except ProoflineError as failure:
+                keep_retry_after(failure, response)
+                raise
             except httpx2.HTTPError as failure:
                 if response.status_code in (429, 503):
                     raise retryable_body_lost(response, failure) from None
                 error = unreadable_problem(response.status_code)
             finally:
                 response.close()
+            keep_retry_after(error, response)
             value = response.headers.get("Retry-After")
-            if response.status_code in (429, 503) and value is not None:
-                error.retry_after_present = True
-                error.retry_after = retry_after(value)
             delay = retry_delay(value, attempt)
             if (
                 request.method != "GET"
@@ -791,26 +802,27 @@ class AsyncRetryTransport(httpx2.AsyncBaseTransport):
                 raise redirect_error(response.status_code) from None
             if encoded_response(response):
                 await response.aclose()
-                raise encoding_error(response.status_code) from None
+                raise keep_retry_after(encoding_error(response.status_code), response) from None
             if not isinstance(response.stream, httpx2.AsyncByteStream):
                 await response.aclose()
-                raise unreadable_problem(response.status_code)
+                raise keep_retry_after(unreadable_problem(response.status_code), response)
             response.stream = AsyncDeadlineStream(response.stream, response.status_code, deadline)
             if 200 <= response.status_code < 300:
                 return response
             try:
                 await response.aread()
                 error = problem(response, self._token, request)
+            except ProoflineError as failure:
+                keep_retry_after(failure, response)
+                raise
             except httpx2.HTTPError as failure:
                 if response.status_code in (429, 503):
                     raise retryable_body_lost(response, failure) from None
                 error = unreadable_problem(response.status_code)
             finally:
                 await response.aclose()
+            keep_retry_after(error, response)
             value = response.headers.get("Retry-After")
-            if response.status_code in (429, 503) and value is not None:
-                error.retry_after_present = True
-                error.retry_after = retry_after(value)
             delay = retry_delay(value, attempt)
             if (
                 request.method != "GET"

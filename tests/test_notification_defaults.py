@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import inspect
 import json
 from collections.abc import AsyncIterator
@@ -406,6 +407,60 @@ async def test_notification_write_does_not_retry_early(
             assert exc_info.value.detail == "Try again."
             assert [r.method for r in peer.requests] == ["GET", "PATCH"]
             assert clock.delays == []
+
+
+@MODES
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("retry_after", ["10", "120", "invalid"])
+@pytest.mark.parametrize("encoded", [True, False])
+async def test_notification_write_respects_retry_after_on_rejected_body(
+    mode: str,
+    status: int,
+    retry_after: str,
+    encoded: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = Clock(monkeypatch)
+    monkeypatch.setattr(notifications_module, "uniform", lambda a, _b: a)
+
+    def respond(_request: Request, index: int) -> Reply:
+        if index == 0:
+            return snapshot(
+                "rev-1",
+                [{"kind": "ANSWER_READY", "catalog_default": True, "enabled": True}],
+            )
+        if index == 1:
+            headers = {"Retry-After": retry_after}
+            if encoded:
+                headers["Content-Encoding"] = "gzip"
+            body = gzip.compress(b"{}") if encoded else b"x" * (_transport.MAX_RESPONSE_BYTES + 1)
+            return Reply(status=status, headers=headers, body=body)
+        return snapshot(
+            "rev-2",
+            [{"kind": "ANSWER_READY", "catalog_default": True, "enabled": False}],
+        )
+
+    with Server(respond) as peer:
+        async with session(mode, peer.url) as client:
+            if retry_after == "10":
+                result = await call(client, ORG, "ANSWER_READY", False, max_retries=2)
+                assert result.written
+                assert [r.method for r in peer.requests] == ["GET", "PATCH", "PATCH"]
+                assert clock.delays == [10.0]
+                first, second = peer.requests[1:]
+                assert first.headers["Idempotency-Key"] == second.headers["Idempotency-Key"]
+                assert first.headers["If-Match"] == second.headers["If-Match"]
+                assert first.body == second.body
+            else:
+                with pytest.raises(ProoflineError) as exc_info:
+                    await call(client, ORG, "ANSWER_READY", False, max_retries=2)
+                assert exc_info.value.status == status
+                assert exc_info.value.type == "urn:proofline:sdk:invalid-response"
+                assert ("identity encoding" if encoded else "8 MiB") in exc_info.value.detail
+                assert exc_info.value.retry_after_present
+                assert exc_info.value.retry_after == (120.0 if retry_after == "120" else None)
+                assert [r.method for r in peer.requests] == ["GET", "PATCH"]
+                assert clock.delays == []
 
 
 @MODES
