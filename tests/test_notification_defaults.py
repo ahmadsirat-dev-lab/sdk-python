@@ -469,7 +469,7 @@ async def test_notification_write_respects_retry_after_on_rejected_body(
 @MODES
 @pytest.mark.parametrize("status", [429, 503])
 @pytest.mark.parametrize("timeout_exception", [False, True])
-@pytest.mark.parametrize("retry_after", [None, "10", "120"])
+@pytest.mark.parametrize("retry_after", [None, "10", "120", "invalid"])
 async def test_notification_timeout_after_received_retry_after_does_not_resend_early(
     mode: str,
     status: int,
@@ -506,14 +506,14 @@ async def test_notification_timeout_after_received_retry_after_does_not_resend_e
 
     with Server(respond) as peer:
         async with session(mode, peer.url) as client:
-            if retry_after == "120":
+            if retry_after in ("120", "invalid"):
                 with pytest.raises(ProoflineError) as exc_info:
                     await call(client, ORG, "ANSWER_READY", False, max_retries=2)
                 assert exc_info.value.status == 0
                 assert exc_info.value.type == "urn:proofline:sdk:timeout"
                 assert exc_info.value.detail == "The request deadline expired."
                 assert exc_info.value.retry_after_present
-                assert exc_info.value.retry_after == 120
+                assert exc_info.value.retry_after == (120.0 if retry_after == "120" else None)
                 assert [r.method for r in peer.requests] == ["GET", "PATCH"]
                 assert clock.delays == []
             elif retry_after == "10":

@@ -345,9 +345,19 @@ def invalid_response() -> ProoflineError:
     )
 
 
+@dataclass(frozen=True)
+class _RetryAfterHint:
+    delay: float | None
+
+
 def network_error(error: httpx2.HTTPError) -> ProoflineError:
     if isinstance(error, httpx2.TimeoutException):
-        return timeout_error()
+        failure = timeout_error()
+        hint = getattr(error, "_proofline_retry_after", None)
+        if isinstance(hint, _RetryAfterHint):
+            failure.retry_after_present = True
+            failure.retry_after = hint.delay
+        return failure
     return ProoflineError(
         0, "urn:proofline:sdk:transport-unavailable", "Could not reach the Proofline API."
     )
@@ -387,7 +397,12 @@ class RetryableBodyLost(ProoflineError):
 def retryable_body_lost(response: httpx2.Response, failure: httpx2.HTTPError) -> Exception:
     # A read that ran out of time stays a timeout; a lost body keeps the Retry-After.
     if isinstance(failure, httpx2.TimeoutException):
-        return keep_retry_after(timeout_error(), response)
+        # MCP maps HTTPError separately. Preserve the original exception and
+        # carry only the parsed hint into the normal REST network_error mapping.
+        value = response.headers.get("Retry-After")
+        if value is not None:
+            setattr(failure, "_proofline_retry_after", _RetryAfterHint(retry_after(value)))
+        return failure
     return keep_retry_after(RetryableBodyLost(None), response)
 
 
