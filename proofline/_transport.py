@@ -50,6 +50,7 @@ from ._sync_http import Transport as SyncHTTPTransport
 
 VERSION = "13.5.4"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_RETRY_AFTER = 60.0
 WEEKDAY = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
 FULL_WEEKDAY = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
 MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
@@ -228,6 +229,8 @@ class ProoflineError(Exception):
         self.repository_name = repository_name
         self.configuration_problem = configuration_problem
         self.code = code
+        self.retry_after: float | None = None
+        self.retry_after_present = False
         super().__init__(f"Proofline request failed (HTTP {status}).")
 
     def __repr__(self) -> str:
@@ -342,9 +345,19 @@ def invalid_response() -> ProoflineError:
     )
 
 
+@dataclass(frozen=True)
+class _RetryAfterHint:
+    delay: float | None
+
+
 def network_error(error: httpx2.HTTPError) -> ProoflineError:
     if isinstance(error, httpx2.TimeoutException):
-        return timeout_error()
+        failure = timeout_error()
+        hint = getattr(error, "_proofline_retry_after", None)
+        if isinstance(hint, _RetryAfterHint):
+            failure.retry_after_present = True
+            failure.retry_after = hint.delay
+        return failure
     return ProoflineError(
         0, "urn:proofline:sdk:transport-unavailable", "Could not reach the Proofline API."
     )
@@ -378,13 +391,19 @@ class RetryableBodyLost(ProoflineError):
             0, "urn:proofline:sdk:transport-unavailable", "Could not reach the Proofline API."
         )
         self.retry_after = retry_after
+        self.retry_after_present = retry_after is not None
 
 
 def retryable_body_lost(response: httpx2.Response, failure: httpx2.HTTPError) -> Exception:
     # A read that ran out of time stays a timeout; a lost body keeps the Retry-After.
     if isinstance(failure, httpx2.TimeoutException):
+        # MCP maps HTTPError separately. Preserve the original exception and
+        # carry only the parsed hint into the normal REST network_error mapping.
+        value = response.headers.get("Retry-After")
+        if value is not None:
+            setattr(failure, "_proofline_retry_after", _RetryAfterHint(retry_after(value)))
         return failure
-    return RetryableBodyLost(retry_after(response.headers.get("Retry-After")))
+    return keep_retry_after(RetryableBodyLost(None), response)
 
 
 @contextmanager
@@ -423,7 +442,7 @@ def retry_delay(value: str | None, attempt: int) -> float | None:
     if value is None:
         return float(2**attempt)
     delay = retry_after(value)
-    return delay if delay is not None and delay <= 60 else None
+    return delay if delay is not None and delay <= MAX_RETRY_AFTER else None
 
 
 def retry_after(value: str | None) -> float | None:
@@ -618,6 +637,16 @@ def redirect_error(status: int) -> ProoflineError:
     )
 
 
+def keep_retry_after(error: ProoflineError, response: httpx2.Response) -> ProoflineError:
+    """Keep retry hints even when we reject the body of a retryable HTTP problem."""
+    if response.status_code in (429, 503):
+        value = response.headers.get("Retry-After")
+        if value is not None:
+            error.retry_after_present = True
+            error.retry_after = retry_after(value)
+    return error
+
+
 def unreadable_problem(status: int) -> ProoflineError:
     return ProoflineError(status, "about:blank", "Proofline returned an unreadable HTTP problem.")
 
@@ -727,23 +756,28 @@ class RetryTransport(httpx2.BaseTransport):
                 raise redirect_error(response.status_code) from None
             if encoded_response(response):
                 response.close()
-                raise encoding_error(response.status_code) from None
+                raise keep_retry_after(encoding_error(response.status_code), response) from None
             if not isinstance(response.stream, httpx2.SyncByteStream):
                 response.close()
-                raise unreadable_problem(response.status_code)
+                raise keep_retry_after(unreadable_problem(response.status_code), response)
             response.stream = DeadlineStream(response.stream, response.status_code, deadline)
             if 200 <= response.status_code < 300:
                 return response
             try:
                 response.read()
                 error = problem(response, self._token, request)
+            except ProoflineError as failure:
+                keep_retry_after(failure, response)
+                raise
             except httpx2.HTTPError as failure:
                 if response.status_code in (429, 503):
                     raise retryable_body_lost(response, failure) from None
                 error = unreadable_problem(response.status_code)
             finally:
                 response.close()
-            delay = retry_delay(response.headers.get("Retry-After"), attempt)
+            keep_retry_after(error, response)
+            value = response.headers.get("Retry-After")
+            delay = retry_delay(value, attempt)
             if (
                 request.method != "GET"
                 or not RETRY_READS.get()
@@ -780,23 +814,28 @@ class AsyncRetryTransport(httpx2.AsyncBaseTransport):
                 raise redirect_error(response.status_code) from None
             if encoded_response(response):
                 await response.aclose()
-                raise encoding_error(response.status_code) from None
+                raise keep_retry_after(encoding_error(response.status_code), response) from None
             if not isinstance(response.stream, httpx2.AsyncByteStream):
                 await response.aclose()
-                raise unreadable_problem(response.status_code)
+                raise keep_retry_after(unreadable_problem(response.status_code), response)
             response.stream = AsyncDeadlineStream(response.stream, response.status_code, deadline)
             if 200 <= response.status_code < 300:
                 return response
             try:
                 await response.aread()
                 error = problem(response, self._token, request)
+            except ProoflineError as failure:
+                keep_retry_after(failure, response)
+                raise
             except httpx2.HTTPError as failure:
                 if response.status_code in (429, 503):
                     raise retryable_body_lost(response, failure) from None
                 error = unreadable_problem(response.status_code)
             finally:
                 await response.aclose()
-            delay = retry_delay(response.headers.get("Retry-After"), attempt)
+            keep_retry_after(error, response)
+            value = response.headers.get("Retry-After")
+            delay = retry_delay(value, attempt)
             if (
                 request.method != "GET"
                 or not RETRY_READS.get()

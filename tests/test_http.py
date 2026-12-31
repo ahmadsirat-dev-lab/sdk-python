@@ -1154,6 +1154,42 @@ async def test_fixes_preserve_unavailable_context_and_never_retry(mode: str) -> 
 
 
 @MODES
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("retry_after", [None, "120"])
+async def test_mcp_problem_body_timeout_keeps_transport_error(
+    mode: str, status: int, retry_after: str | None
+) -> None:
+    def respond(request: Request, _index: int) -> Reply:
+        body = json.loads(request.body)
+        if body["method"] == "initialize":
+            return Reply(
+                body={"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25"}}
+            )
+        if body["method"] == "notifications/initialized":
+            return Reply(status=202, body=b"")
+        assert body["method"] == "tools/call"
+        headers = {} if retry_after is None else {"Retry-After": retry_after}
+        # The status and headers arrive, but the response body read times out.
+        return Reply(status, {"detail": "Unavailable."}, headers, first_pause=1.5)
+
+    with Server(respond) as server:
+        async with session(mode, server.url, timeout=0.5) as client:
+            with pytest.raises(ProoflineError) as raised:
+                result = client.mcp.list_organizations()
+                if inspect.isawaitable(result):
+                    await result
+            assert raised.value.status == 0
+            assert raised.value.type == "urn:proofline:sdk:transport"
+            assert raised.value.detail == "MCP transport failed."
+        assert [request.method for request in server.requests] == ["POST"] * 3
+        assert [json.loads(request.body)["method"] for request in server.requests] == [
+            "initialize",
+            "notifications/initialized",
+            "tools/call",
+        ]
+
+
+@MODES
 async def test_mcp_per_call_organizations_and_refusals(mode: str) -> None:
     first, second, foreign = (str(ORG), str(REVIEW), str(ASSESSMENT))
     admitted = [first, second]
