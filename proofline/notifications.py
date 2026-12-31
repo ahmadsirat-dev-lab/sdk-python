@@ -251,9 +251,14 @@ def revision_mismatch(error: ProoflineError) -> bool:
     return error.status == _REVISION_MISMATCH
 
 
-def retry_delay(retry: int) -> float:
-    """Bounded jittered backoff before resending an undecided PATCH."""
+def retry_delay(error: ProoflineError, retry: int) -> float | None:
+    """Respect Retry-After; otherwise use bounded jittered backoff."""
 
-    delay = min(_MAX_RETRY_DELAY, float(2**retry)) * uniform(0.5, 1.0)
+    if error.retry_after_present:
+        delay = error.retry_after
+        if delay is None or delay > _transport.MAX_RETRY_AFTER:
+            return None
+    else:
+        delay = min(_MAX_RETRY_DELAY, float(2**retry)) * uniform(0.5, 1.0)
     _transport.require_retry_budget(delay)
     return delay

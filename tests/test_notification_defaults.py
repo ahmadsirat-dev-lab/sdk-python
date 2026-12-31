@@ -340,6 +340,75 @@ async def test_undecided_status_resends_identical_key_if_match_and_body_without_
 
 
 @MODES
+@pytest.mark.parametrize("retry_after", ["0", "10", "60"])
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("lost_body", [False, True])
+async def test_notification_write_waits_for_rate_limit(
+    mode: str, retry_after: str, status: int, lost_body: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock(monkeypatch)
+    monkeypatch.setattr(notifications_module, "uniform", lambda a, _b: a)
+
+    def respond(_request: Request, index: int) -> Reply:
+        if index == 0:
+            return snapshot(
+                "rev-1",
+                [{"kind": "ANSWER_READY", "catalog_default": True, "enabled": True}],
+            )
+        if index == 1:
+            return Reply(
+                status=status,
+                headers={"Retry-After": retry_after},
+                body={"type": "about:blank", "title": "Transient", "detail": "Try again."},
+                disconnect_after=1 if lost_body else None,
+            )
+        return snapshot(
+            "rev-2",
+            [{"kind": "ANSWER_READY", "catalog_default": True, "enabled": False}],
+        )
+
+    with Server(respond) as peer:
+        async with session(mode, peer.url) as client:
+            result = await call(client, ORG, "ANSWER_READY", False, max_retries=1)
+            assert result.written is True
+            assert [r.method for r in peer.requests] == ["GET", "PATCH", "PATCH"]
+            assert clock.delays == [float(retry_after)]
+            first, second = peer.requests[1:]
+            assert first.headers["Idempotency-Key"] == second.headers["Idempotency-Key"]
+            assert first.headers["If-Match"] == second.headers["If-Match"]
+
+
+@MODES
+@pytest.mark.parametrize("retry_after", ["61", "300", "invalid", "-1"])
+@pytest.mark.parametrize("status", [429, 503])
+async def test_notification_write_does_not_retry_early(
+    mode: str, retry_after: str, status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock(monkeypatch)
+
+    def respond(_request: Request, index: int) -> Reply:
+        if index == 0:
+            return snapshot(
+                "rev-1",
+                [{"kind": "ANSWER_READY", "catalog_default": True, "enabled": True}],
+            )
+        return Reply(
+            status=status,
+            headers={"Retry-After": retry_after},
+            body={"type": "about:blank", "title": "Transient", "detail": "Try again."},
+        )
+
+    with Server(respond) as peer:
+        async with session(mode, peer.url) as client:
+            with pytest.raises(ProoflineError) as exc_info:
+                await call(client, ORG, "ANSWER_READY", False, max_retries=2)
+            assert exc_info.value.status == status
+            assert exc_info.value.detail == "Try again."
+            assert [r.method for r in peer.requests] == ["GET", "PATCH"]
+            assert clock.delays == []
+
+
+@MODES
 async def test_client_timeout_on_patch_resends_with_same_idempotency_key(
     mode: str,
     monkeypatch: pytest.MonkeyPatch,

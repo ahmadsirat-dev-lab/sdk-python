@@ -877,7 +877,9 @@ class ProoflineClient(Operations):
         re-read and checked again, up to ``max_conflicts`` times. A write whose
         outcome is undecided (429, 502, 503, 504, or a transport/timeout error)
         is resent with the identical ``Idempotency-Key`` and ``If-Match``, up
-        to ``max_retries`` times.
+        to ``max_retries`` times. A rate limit or unavailable service with a
+        valid Retry-After of at most 60 seconds delays the resend accordingly.
+        An invalid or longer Retry-After returns the original error instead.
         """
 
         canonical_kind, desired, patch, conflict_limit, retry_limit = (
@@ -907,7 +909,10 @@ class ProoflineClient(Operations):
                     raise
                 except ProoflineError as error:
                     if notifications.undecided(error) and retry < retry_limit:
-                        sleep(notifications.retry_delay(retry))
+                        delay = notifications.retry_delay(error, retry)
+                        if delay is None:
+                            raise
+                        sleep(delay)
                         retry += 1
                         continue
                     if notifications.revision_mismatch(error) and conflicts < conflict_limit:
@@ -1479,7 +1484,10 @@ class AsyncProoflineClient(AsyncOperations):
                     raise
                 except ProoflineError as error:
                     if notifications.undecided(error) and retry < retry_limit:
-                        await async_sleep(notifications.retry_delay(retry))
+                        delay = notifications.retry_delay(error, retry)
+                        if delay is None:
+                            raise
+                        await async_sleep(delay)
                         retry += 1
                         continue
                     if notifications.revision_mismatch(error) and conflicts < conflict_limit:

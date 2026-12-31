@@ -50,6 +50,7 @@ from ._sync_http import Transport as SyncHTTPTransport
 
 VERSION = "13.5.4"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_RETRY_AFTER = 60.0
 WEEKDAY = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
 FULL_WEEKDAY = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
 MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
@@ -228,6 +229,8 @@ class ProoflineError(Exception):
         self.repository_name = repository_name
         self.configuration_problem = configuration_problem
         self.code = code
+        self.retry_after: float | None = None
+        self.retry_after_present = False
         super().__init__(f"Proofline request failed (HTTP {status}).")
 
     def __repr__(self) -> str:
@@ -378,13 +381,17 @@ class RetryableBodyLost(ProoflineError):
             0, "urn:proofline:sdk:transport-unavailable", "Could not reach the Proofline API."
         )
         self.retry_after = retry_after
+        self.retry_after_present = retry_after is not None
 
 
 def retryable_body_lost(response: httpx2.Response, failure: httpx2.HTTPError) -> Exception:
     # A read that ran out of time stays a timeout; a lost body keeps the Retry-After.
     if isinstance(failure, httpx2.TimeoutException):
         return failure
-    return RetryableBodyLost(retry_after(response.headers.get("Retry-After")))
+    value = response.headers.get("Retry-After")
+    error = RetryableBodyLost(retry_after(value))
+    error.retry_after_present = value is not None
+    return error
 
 
 @contextmanager
@@ -423,7 +430,7 @@ def retry_delay(value: str | None, attempt: int) -> float | None:
     if value is None:
         return float(2**attempt)
     delay = retry_after(value)
-    return delay if delay is not None and delay <= 60 else None
+    return delay if delay is not None and delay <= MAX_RETRY_AFTER else None
 
 
 def retry_after(value: str | None) -> float | None:
@@ -743,7 +750,11 @@ class RetryTransport(httpx2.BaseTransport):
                 error = unreadable_problem(response.status_code)
             finally:
                 response.close()
-            delay = retry_delay(response.headers.get("Retry-After"), attempt)
+            value = response.headers.get("Retry-After")
+            if response.status_code in (429, 503) and value is not None:
+                error.retry_after_present = True
+                error.retry_after = retry_after(value)
+            delay = retry_delay(value, attempt)
             if (
                 request.method != "GET"
                 or not RETRY_READS.get()
@@ -796,7 +807,11 @@ class AsyncRetryTransport(httpx2.AsyncBaseTransport):
                 error = unreadable_problem(response.status_code)
             finally:
                 await response.aclose()
-            delay = retry_delay(response.headers.get("Retry-After"), attempt)
+            value = response.headers.get("Retry-After")
+            if response.status_code in (429, 503) and value is not None:
+                error.retry_after_present = True
+                error.retry_after = retry_after(value)
+            delay = retry_delay(value, attempt)
             if (
                 request.method != "GET"
                 or not RETRY_READS.get()
