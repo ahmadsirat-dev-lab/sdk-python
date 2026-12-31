@@ -387,11 +387,8 @@ class RetryableBodyLost(ProoflineError):
 def retryable_body_lost(response: httpx2.Response, failure: httpx2.HTTPError) -> Exception:
     # A read that ran out of time stays a timeout; a lost body keeps the Retry-After.
     if isinstance(failure, httpx2.TimeoutException):
-        return failure
-    value = response.headers.get("Retry-After")
-    error = RetryableBodyLost(retry_after(value))
-    error.retry_after_present = value is not None
-    return error
+        return keep_retry_after(timeout_error(), response)
+    return keep_retry_after(RetryableBodyLost(None), response)
 
 
 @contextmanager
@@ -627,7 +624,7 @@ def redirect_error(status: int) -> ProoflineError:
 
 def keep_retry_after(error: ProoflineError, response: httpx2.Response) -> ProoflineError:
     """Keep retry hints even when we reject the body of a retryable HTTP problem."""
-    if error.status in (429, 503):
+    if response.status_code in (429, 503):
         value = response.headers.get("Retry-After")
         if value is not None:
             error.retry_after_present = True

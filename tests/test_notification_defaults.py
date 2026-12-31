@@ -8,10 +8,13 @@ import inspect
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import Any
 from uuid import UUID
 
 import anyio
+import httpx2
 import pytest
 from pydantic import SecretStr
 
@@ -461,6 +464,118 @@ async def test_notification_write_respects_retry_after_on_rejected_body(
                 assert exc_info.value.retry_after == (120.0 if retry_after == "120" else None)
                 assert [r.method for r in peer.requests] == ["GET", "PATCH"]
                 assert clock.delays == []
+
+
+@MODES
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("timeout_exception", [False, True])
+@pytest.mark.parametrize("retry_after", [None, "10", "120"])
+async def test_notification_timeout_after_received_retry_after_does_not_resend_early(
+    mode: str,
+    status: int,
+    timeout_exception: bool,
+    retry_after: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = Clock(monkeypatch)
+    monkeypatch.setattr(notifications_module, "uniform", lambda a, _b: a)
+    original = _transport.check_stream
+
+    def expire(size: int, response_status: int, deadline: float) -> None:
+        if response_status == status:
+            if timeout_exception:
+                raise httpx2.ReadTimeout("Simulated body read timeout")
+            raise _transport.timeout_error()
+        original(size, response_status, deadline)
+
+    monkeypatch.setattr(_transport, "check_stream", expire)
+
+    def respond(_request: Request, index: int) -> Reply:
+        if index == 0:
+            return snapshot(
+                "rev-1",
+                [{"kind": "ANSWER_READY", "catalog_default": True, "enabled": True}],
+            )
+        if index == 1:
+            headers = {} if retry_after is None else {"Retry-After": retry_after}
+            return Reply(status, {"detail": "Unavailable."}, headers)
+        return snapshot(
+            "rev-2",
+            [{"kind": "ANSWER_READY", "catalog_default": True, "enabled": False}],
+        )
+
+    with Server(respond) as peer:
+        async with session(mode, peer.url) as client:
+            if retry_after == "120":
+                with pytest.raises(ProoflineError) as exc_info:
+                    await call(client, ORG, "ANSWER_READY", False, max_retries=2)
+                assert exc_info.value.status == 0
+                assert exc_info.value.type == "urn:proofline:sdk:timeout"
+                assert exc_info.value.detail == "The request deadline expired."
+                assert exc_info.value.retry_after_present
+                assert exc_info.value.retry_after == 120
+                assert [r.method for r in peer.requests] == ["GET", "PATCH"]
+                assert clock.delays == []
+            elif retry_after == "10":
+                with _transport.review_wait_budget(5):
+                    with pytest.raises(_transport.RetryDeadlineExceeded):
+                        await call(client, ORG, "ANSWER_READY", False, max_retries=2)
+                assert [r.method for r in peer.requests] == ["GET", "PATCH"]
+                assert clock.delays == []
+            else:
+                result = await call(client, ORG, "ANSWER_READY", False, max_retries=2)
+                assert result.written
+                assert [r.method for r in peer.requests] == ["GET", "PATCH", "PATCH"]
+                assert clock.delays == [0.5]
+
+
+@MODES
+@pytest.mark.parametrize("delay", [None, 60, 61])
+async def test_notification_write_rejected_body_preserves_http_date_and_header_absence(
+    mode: str, delay: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock(monkeypatch)
+    instant = datetime(2026, 12, 31, tzinfo=UTC)
+
+    class Calendar(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return instant
+
+    monkeypatch.setattr(_transport, "datetime", Calendar)
+    monkeypatch.setattr(notifications_module, "uniform", lambda a, _b: a)
+
+    def respond(_request: Request, index: int) -> Reply:
+        if index == 0:
+            return snapshot(
+                "rev-1",
+                [{"kind": "ANSWER_READY", "catalog_default": True, "enabled": True}],
+            )
+        if index == 1:
+            headers = {"Content-Encoding": "gzip"}
+            if delay is not None:
+                headers["Retry-After"] = format_datetime(
+                    instant + timedelta(seconds=delay), usegmt=True
+                )
+            return Reply(503, gzip.compress(b"{}"), headers)
+        return snapshot(
+            "rev-2",
+            [{"kind": "ANSWER_READY", "catalog_default": True, "enabled": False}],
+        )
+
+    with Server(respond) as peer:
+        async with session(mode, peer.url) as client:
+            if delay == 61:
+                with pytest.raises(ProoflineError) as exc_info:
+                    await call(client, ORG, "ANSWER_READY", False, max_retries=2)
+                assert exc_info.value.retry_after == 61
+                assert [r.method for r in peer.requests] == ["GET", "PATCH"]
+                assert clock.delays == []
+            else:
+                result = await call(client, ORG, "ANSWER_READY", False, max_retries=2)
+                assert result.written
+                assert [r.method for r in peer.requests] == ["GET", "PATCH", "PATCH"]
+                assert clock.delays == [0.5 if delay is None else 60.0]
 
 
 @MODES
